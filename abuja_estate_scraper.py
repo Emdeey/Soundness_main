@@ -1,6 +1,8 @@
 """
 Abuja Estate Manager Contact Scraper
-Scrapes estate/facility manager contact info from Nigerian property sites and Google.
+Sources:
+  - NigeriaPropertyCentre (NPC): phones + company names (emails not exposed in HTML)
+  - DuckDuckGo HTML search: visits result pages to extract emails, phones, names
 Output: abuja_estate_contacts.csv
 """
 
@@ -8,8 +10,8 @@ import csv
 import re
 import time
 import logging
-from dataclasses import dataclass, fields
-from urllib.parse import urlencode, urljoin, urlparse
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -30,14 +32,19 @@ HEADERS = {
 }
 
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
-PHONE_RE = re.compile(
-    r"(?:\+?234|0)[\s\-]?(?:7|8|9|1)(?:0|1)[\s\-]?\d{4}[\s\-]?\d{4}"
-)
+PHONE_RE = re.compile(r"(?:\+?234|0)[\s\-]?(?:7|8|9|1)(?:0|1)[\s\-]?\d{4}[\s\-]?\d{4}")
 
-# Emails to exclude (site infrastructure, not contacts)
 EMAIL_BLOCKLIST = {
     "example.com", "sentry.io", "wixpress.com", "googleapis.com",
-    "cloudflare.com", "schema.org",
+    "cloudflare.com", "schema.org", "w3.org", "openstreetmap.org",
+    "jquery.com", "bootstrapcdn.com", "duckduckgo.com",
+}
+
+# Pages unlikely to contain direct estate-manager contact info
+SKIP_DOMAINS = {
+    "glassdoor.com", "linkedin.com", "indeed.com", "jobberman.com",
+    "jooble.org", "ziprecruiter.com", "salary.com", "twitter.com",
+    "youtube.com", "wikipedia.org", "instagram.com",
 }
 
 
@@ -55,9 +62,14 @@ def is_valid_email(email: str) -> bool:
     return not any(blocked in domain for blocked in EMAIL_BLOCKLIST)
 
 
-def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
+def should_skip_domain(url: str) -> bool:
+    host = urlparse(url).netloc.lower().lstrip("www.")
+    return any(skip in host for skip in SKIP_DOMAINS)
+
+
+def fetch(url: str, session: requests.Session, **kwargs) -> BeautifulSoup | None:
     try:
-        resp = session.get(url, headers=HEADERS, timeout=15)
+        resp = session.get(url, headers=HEADERS, timeout=15, **kwargs)
         resp.raise_for_status()
         return BeautifulSoup(resp.text, "html.parser")
     except requests.RequestException as exc:
@@ -65,100 +77,132 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
         return None
 
 
+def fetch_post(url: str, data: dict, session: requests.Session) -> BeautifulSoup | None:
+    try:
+        resp = session.post(
+            url,
+            data=data,
+            headers={**HEADERS, "Content-Type": "application/x-www-form-urlencoded"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return BeautifulSoup(resp.text, "html.parser")
+    except requests.RequestException as exc:
+        log.warning("POST failed %s — %s", url, exc)
+        return None
+
+
 def extract_emails(text: str) -> list[str]:
     return [e for e in EMAIL_RE.findall(text) if is_valid_email(e)]
 
 
-def extract_phones(text: str) -> list[str]:
-    return PHONE_RE.findall(text)
-
-
 def clean_phone(phone: str) -> str:
-    return re.sub(r"[\s\-]", "", phone)
+    """Strip whitespace/dashes and normalise to local 0XXXXXXXXXX format."""
+    p = re.sub(r"[\s\-]", "", phone)
+    # +2348012345678 or 2348012345678 -> 08012345678
+    p = re.sub(r"^\+?234", "0", p)
+    return p
+
+
+def extract_phones_from_inputs(soup: BeautifulSoup) -> list[str]:
+    seen: set[str] = set()
+    phones: list[str] = []
+    for inp in soup.find_all("input"):
+        val = inp.get("value", "")
+        if val and PHONE_RE.search(val):
+            # Input value may be comma-separated (e.g. "0801..., 0802...")
+            for raw in val.split(","):
+                raw = raw.strip()
+                if PHONE_RE.search(raw):
+                    cleaned = clean_phone(raw)
+                    if cleaned not in seen:
+                        seen.add(cleaned)
+                        phones.append(cleaned)
+    return phones
 
 
 # ---------------------------------------------------------------------------
 # Nigeria Property Centre
+# NPC hides emails behind JS; we collect phone + company name only.
 # ---------------------------------------------------------------------------
 
 NPC_BASE = "https://www.nigeriapropertycentre.com"
-NPC_SEARCH = "/properties/for-sale/abuja"  # estate listings in Abuja
 
 
 def scrape_npc_listing(url: str, session: requests.Session) -> list[Contact]:
-    """Extract contact info from a single NPC property detail page."""
     soup = fetch(url, session)
     if not soup:
         return []
     time.sleep(REQUEST_DELAY)
 
-    text = soup.get_text(" ", strip=True)
-    emails = extract_emails(text)
-    phones = [clean_phone(p) for p in extract_phones(text)]
+    # Phone: hidden in <input value="..."> by showPhoneNumbers() JS
+    phones = extract_phones_from_inputs(soup)
+    if not phones:
+        text = soup.get_text(" ", strip=True)
+        phones = [clean_phone(p) for p in PHONE_RE.findall(text)]
 
-    # Estate/company name — usually in .company-name or the agent card
+    # Company/agent: link to /property-owners/<slug> or /agents/<slug>
+    owner_link = soup.find("a", href=re.compile(r"/property-owners/|/agents/|/developers/"))
     estate = ""
-    for selector in [".company-name", ".agent-company", ".listing-company"]:
-        el = soup.select_one(selector)
-        if el:
-            estate = el.get_text(strip=True)
-            break
-    if not estate:
-        title_el = soup.select_one("h1")
-        if title_el:
-            estate = title_el.get_text(strip=True)[:80]
+    if owner_link:
+        # Prefer the <strong> child (company name) over the link's full text
+        strong = owner_link.find("strong")
+        estate = (strong or owner_link).get_text(strip=True)
 
-    # Agent name
-    name = ""
-    for selector in [".agent-name", ".poster-name", "[itemprop='name']"]:
-        el = soup.select_one(selector)
-        if el:
-            name = el.get_text(strip=True)
-            break
+    # Fall back: scan "Marketed by" block for a <strong> company name
+    if not estate or estate.lower().startswith("view all"):
+        marketed = soup.find(string=re.compile(r"Marketed by", re.I))
+        if marketed:
+            block = marketed.find_parent()
+            if block:
+                strong = block.find("strong")
+                estate = strong.get_text(strip=True) if strong else ""
 
-    if not emails:
+    # Deduplicate phones; normalise to local format
+    unique_phones = list(dict.fromkeys(phones))
+
+    # No email available from NPC HTML — still worth recording phone contacts
+    if not unique_phones:
         return []
 
-    contacts = []
-    for email in set(emails):
-        contacts.append(Contact(
-            name=name,
-            email=email,
-            estate_company=estate,
-            phone=phones[0] if phones else "",
-            source_url=url,
-        ))
-    return contacts
+    return [Contact(
+        name="",
+        email="",
+        estate_company=estate,
+        phone=", ".join(unique_phones),
+        source_url=url,
+    )]
 
 
 def scrape_npc(session: requests.Session, max_pages: int = 5) -> list[Contact]:
-    log.info("Scraping NigeriaPropertyCentre...")
+    log.info("Scraping NigeriaPropertyCentre (phones/companies)...")
     contacts: list[Contact] = []
+    seen_listings: set[str] = set()
 
     for page in range(1, max_pages + 1):
-        params = {"page": page}
-        url = NPC_BASE + NPC_SEARCH + "?" + urlencode(params)
+        url = f"{NPC_BASE}/for-sale/abuja?page={page}"
         soup = fetch(url, session)
         if not soup:
             break
         time.sleep(REQUEST_DELAY)
 
-        # Collect listing links
-        listing_links = []
-        for a in soup.select("a[href]"):
-            href = a["href"]
-            if "/properties/" in href and href != NPC_SEARCH:
-                full = urljoin(NPC_BASE, href)
-                if full not in listing_links:
-                    listing_links.append(full)
+        # Listing links: contain "abuja" and a 5+ digit ID
+        listing_links = list({
+            a["href"] for a in soup.select("a[href]")
+            if "abuja" in a["href"].lower() and re.search(r"\d{5,}", a["href"])
+        })
 
         if not listing_links:
             log.info("NPC: no listings on page %d, stopping.", page)
             break
 
         log.info("NPC page %d: %d listings", page, len(listing_links))
-        for link in listing_links:
-            contacts.extend(scrape_npc_listing(link, session))
+        for href in listing_links:
+            if href in seen_listings:
+                continue
+            seen_listings.add(href)
+            full_url = urljoin(NPC_BASE, href)
+            contacts.extend(scrape_npc_listing(full_url, session))
             time.sleep(REQUEST_DELAY)
 
     log.info("NPC: collected %d contacts", len(contacts))
@@ -166,105 +210,24 @@ def scrape_npc(session: requests.Session, max_pages: int = 5) -> list[Contact]:
 
 
 # ---------------------------------------------------------------------------
-# PropertyPro
+# DuckDuckGo HTML search — visits result pages to find emails
 # ---------------------------------------------------------------------------
 
-PP_BASE = "https://www.propertypro.ng"
-PP_SEARCH = "/property-for-sale/in-abuja"
+DDG_URL = "https://html.duckduckgo.com/html/"
 
-
-def scrape_pp_listing(url: str, session: requests.Session) -> list[Contact]:
-    soup = fetch(url, session)
-    if not soup:
-        return []
-    time.sleep(REQUEST_DELAY)
-
-    text = soup.get_text(" ", strip=True)
-    emails = extract_emails(text)
-    phones = [clean_phone(p) for p in extract_phones(text)]
-
-    estate = ""
-    for selector in [".company-name", ".agent-company", "h1", ".listing-title"]:
-        el = soup.select_one(selector)
-        if el:
-            estate = el.get_text(strip=True)[:80]
-            break
-
-    name = ""
-    for selector in [".agent-name", ".poster-name", ".contact-name"]:
-        el = soup.select_one(selector)
-        if el:
-            name = el.get_text(strip=True)
-            break
-
-    if not emails:
-        return []
-
-    contacts = []
-    for email in set(emails):
-        contacts.append(Contact(
-            name=name,
-            email=email,
-            estate_company=estate,
-            phone=phones[0] if phones else "",
-            source_url=url,
-        ))
-    return contacts
-
-
-def scrape_propertypro(session: requests.Session, max_pages: int = 5) -> list[Contact]:
-    log.info("Scraping PropertyPro...")
-    contacts: list[Contact] = []
-
-    for page in range(1, max_pages + 1):
-        # PropertyPro uses offset-based pagination
-        offset = (page - 1) * 24
-        url = PP_BASE + PP_SEARCH + f"?page={page}&offset={offset}"
-        soup = fetch(url, session)
-        if not soup:
-            break
-        time.sleep(REQUEST_DELAY)
-
-        listing_links = []
-        for a in soup.select("a[href]"):
-            href = a["href"]
-            # detail pages contain a numeric ID segment
-            if re.search(r"/[a-z\-]+/\d+", href):
-                full = urljoin(PP_BASE, href)
-                if full not in listing_links and PP_BASE in full:
-                    listing_links.append(full)
-
-        if not listing_links:
-            log.info("PropertyPro: no listings on page %d, stopping.", page)
-            break
-
-        log.info("PropertyPro page %d: %d listings", page, len(listing_links))
-        for link in listing_links:
-            contacts.extend(scrape_pp_listing(link, session))
-            time.sleep(REQUEST_DELAY)
-
-    log.info("PropertyPro: collected %d contacts", len(contacts))
-    return contacts
-
-
-# ---------------------------------------------------------------------------
-# Google Search (via HTML scraping — no API key required)
-# ---------------------------------------------------------------------------
-
-GOOGLE_QUERIES = [
+DDG_QUERIES = [
     '"estate manager" "Abuja" "gated estate" email contact',
-    '"facility manager" "Abuja" "gated estate" email',
-    '"estate manager" Abuja contact "@gmail.com" OR "@yahoo.com"',
+    '"facility manager" "Abuja" estate email',
+    '"estate manager" Abuja "@gmail.com" OR "@yahoo.com" contact',
+    'site:nigeriapropertycentre.com OR site:jiji.ng "estate manager" Abuja email',
+    '"Abuja" "gated estate" "estate manager" phone email',
 ]
 
 
-def scrape_google_result(url: str, session: requests.Session) -> list[Contact]:
-    """Visit a page linked from Google and extract contacts."""
-    # Skip non-HTTP links and Google-internal links
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return []
-    if "google.com" in parsed.netloc:
+def scrape_page_for_contacts(url: str, session: requests.Session) -> list[Contact]:
+    """Visit a page and extract all email+phone contacts found."""
+    if should_skip_domain(url):
+        log.info("Skipping domain: %s", url)
         return []
 
     soup = fetch(url, session)
@@ -274,12 +237,11 @@ def scrape_google_result(url: str, session: requests.Session) -> list[Contact]:
 
     text = soup.get_text(" ", strip=True)
     emails = extract_emails(text)
-    phones = [clean_phone(p) for p in extract_phones(text)]
+    phones = [clean_phone(p) for p in PHONE_RE.findall(text)]
 
     if not emails:
         return []
 
-    # Best-effort: site title as estate/company name
     estate = ""
     title_el = soup.find("title")
     if title_el:
@@ -297,53 +259,55 @@ def scrape_google_result(url: str, session: requests.Session) -> list[Contact]:
     return contacts
 
 
-def scrape_google(session: requests.Session, results_per_query: int = 10) -> list[Contact]:
-    log.info("Scraping Google results...")
+def ddg_search(query: str, session: requests.Session) -> tuple[list[str], list[str]]:
+    """
+    Returns (result_urls, snippet_emails) from a DuckDuckGo HTML search.
+    snippet_emails are emails visible in the SERP snippet text itself.
+    """
+    soup = fetch_post(DDG_URL, {"q": query, "kl": "us-en"}, session)
+    if not soup:
+        return [], []
+
+    # Deduplicate: same URL appears 3-4 times per result (title, display, snippet links)
+    seen: set[str] = set()
+    result_urls: list[str] = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if href.startswith("http") and "duckduckgo.com" not in href:
+            if href not in seen:
+                seen.add(href)
+                result_urls.append(href)
+
+    # Emails visible in snippet text (DDG sometimes shows them)
+    snippet_emails = extract_emails(soup.get_text(" ", strip=True))
+
+    return result_urls, snippet_emails
+
+
+def scrape_duckduckgo(session: requests.Session) -> list[Contact]:
+    log.info("Searching via DuckDuckGo...")
     contacts: list[Contact] = []
     visited: set[str] = set()
 
-    for query in GOOGLE_QUERIES:
-        params = {"q": query, "num": results_per_query, "hl": "en"}
-        url = "https://www.google.com/search?" + urlencode(params)
-        soup = fetch(url, session)
-        if not soup:
-            time.sleep(REQUEST_DELAY)
-            continue
+    for query in DDG_QUERIES:
+        log.info("DDG query: %s", query[:60])
+        result_urls, snippet_emails = ddg_search(query, session)
         time.sleep(REQUEST_DELAY)
 
-        # Extract result links — Google wraps them in <a> with /url?q= or direct hrefs
-        result_links: list[str] = []
-        for a in soup.select("a[href]"):
-            href = a["href"]
-            # Google redirect links
-            if href.startswith("/url?q="):
-                from urllib.parse import parse_qs
-                qs = parse_qs(href[len("/url?q="):].split("&")[0])
-                actual = list(qs.keys())[0] if qs else ""
-                if actual.startswith("http"):
-                    result_links.append(actual)
-            elif href.startswith("http") and "google.com" not in href:
-                result_links.append(href)
+        # Record any emails found directly in SERP snippets
+        for email in snippet_emails:
+            contacts.append(Contact(email=email, source_url=DDG_URL))
 
-        # Also scan the SERP page itself for emails
-        serp_text = soup.get_text(" ", strip=True)
-        for email in extract_emails(serp_text):
-            phones_found = [clean_phone(p) for p in extract_phones(serp_text)]
-            contacts.append(Contact(
-                email=email,
-                phone=phones_found[0] if phones_found else "",
-                source_url=url,
-            ))
+        log.info("  %d result URLs, %d snippet emails", len(result_urls), len(snippet_emails))
 
-        log.info("Google query '%s': %d result links", query[:50], len(result_links))
-        for link in result_links:
-            if link in visited:
+        for url in result_urls:
+            if url in visited:
                 continue
-            visited.add(link)
-            contacts.extend(scrape_google_result(link, session))
+            visited.add(url)
+            contacts.extend(scrape_page_for_contacts(url, session))
             time.sleep(REQUEST_DELAY)
 
-    log.info("Google: collected %d contacts", len(contacts))
+    log.info("DuckDuckGo: collected %d contacts", len(contacts))
     return contacts
 
 
@@ -351,14 +315,35 @@ def scrape_google(session: requests.Session, results_per_query: int = 10) -> lis
 # Deduplication & CSV output
 # ---------------------------------------------------------------------------
 
+def primary_phone(phone_field: str) -> str:
+    """Return the first phone number from a comma-separated phone field, normalised."""
+    first = phone_field.split(",")[0].strip()
+    # Strip leading country code so 2348012345678 == 08012345678
+    return re.sub(r"^\+?234", "0", first)
+
+
 def deduplicate(contacts: list[Contact]) -> list[Contact]:
-    seen: set[str] = set()
+    """
+    Deduplicate by email when present; otherwise by primary phone number.
+    This collapses multiple listings from the same NPC agent into one row.
+    """
+    seen_emails: set[str] = set()
+    seen_phones: set[str] = set()
     unique: list[Contact] = []
+
     for c in contacts:
-        key = c.email.lower()
-        if key and key not in seen:
-            seen.add(key)
-            unique.append(c)
+        if c.email:
+            key = c.email.lower()
+            if key not in seen_emails:
+                seen_emails.add(key)
+                unique.append(c)
+        elif c.phone:
+            key = primary_phone(c.phone)
+            if key not in seen_phones:
+                seen_phones.add(key)
+                # Use company name from owner link if the current one looks like a property title
+                unique.append(c)
+
     return unique
 
 
@@ -388,14 +373,13 @@ def main() -> None:
     session.headers.update(HEADERS)
 
     all_contacts: list[Contact] = []
-
     all_contacts.extend(scrape_npc(session))
-    all_contacts.extend(scrape_propertypro(session))
-    all_contacts.extend(scrape_google(session))
+    all_contacts.extend(scrape_duckduckgo(session))
 
     unique = deduplicate(all_contacts)
     log.info("Total unique contacts: %d", len(unique))
     save_csv(unique, OUTPUT_FILE)
+    print(f"\nDone. {len(unique)} contacts written to {OUTPUT_FILE}")
 
 
 if __name__ == "__main__":
